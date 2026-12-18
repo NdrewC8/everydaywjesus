@@ -1,13 +1,266 @@
 rules_version = '2';
 
+// ─────────────────────────────────────────────────────────────
+// church-biz Firebase 프로젝트 전체 규칙 (Biz-net v2 + 매매주)
+//
+// ⚠️ 이 프로젝트는 규칙 세트가 하나뿐이다. 매매주(everydaywjesus) 저장소의
+//    firestore.rules 로 배포하면 이 파일의 biz_ 규칙이 사라진다.
+//    → 두 저장소의 firestore.rules 를 항상 같은 내용으로 유지할 것.
+// ─────────────────────────────────────────────────────────────
 service cloud.firestore {
   match /databases/{database}/documents {
+
+    // ── 공통 ────────────────────────────────────────────────
+    function signedIn() { return request.auth != null; }
+    function uid() { return request.auth.uid; }
+
+    // ── 매매주 ──────────────────────────────────────────────
     function isEverydayAdmin() {
-      return request.auth != null
-        && request.auth.uid == 'I0CR2L3mP6eUO7PwArNWCRBK6so1';
+      return signedIn() && uid() == 'I0CR2L3mP6eUO7PwArNWCRBK6so1';
     }
 
-    // 기존 beloved-biz.kr 규칙: 별도 서비스이므로 이번 변경에서 유지한다.
+    // ── Biz-net v2 ─────────────────────────────────────────
+    function isBizAdmin() {
+      return signedIn() && exists(/databases/$(database)/documents/biz_admins/$(uid()));
+    }
+    function me() {
+      return get(/databases/$(database)/documents/biz_members/$(uid())).data;
+    }
+    function isMember() {
+      return signedIn() && exists(/databases/$(database)/documents/biz_members/$(uid()));
+    }
+    // 가입하면 바로 이용 가능. approved == false 는 관리자가 '이용 정지'한 회원
+    function isActive() {
+      return isBizAdmin() || (isMember() && me().approved == true);
+    }
+    function str(v, max) { return v is string && v.size() <= max; }
+    function optStr(d, k, max) { return !(k in d) || str(d[k], max); }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+
+    // 이용 정지된 휴대폰 번호(문서 ID = 숫자 번호). 관리자만
+    match /biz_blocked/{phone} {
+      allow read, write: if isBizAdmin();
+    }
+
+    // 관리자 목록: 콘솔/이전 스크립트로만 만든다. 클라이언트는 자기 문서 존재 여부만 확인.
+    match /biz_admins/{adminUid} {
+      allow read: if signedIn() && uid() == adminUid;
+      allow write: if false;
+    }
+
+    // 회원 프로필 (전화번호 포함 → 본인과 관리자만 읽기)
+    match /biz_members/{memberUid} {
+      allow read: if signedIn() && (uid() == memberUid || isBizAdmin());
+
+      // 가입: 본인 문서만, 바로 이용 가능(approved true). 이용 정지된 번호는 다시 가입할 수 없다
+      allow create: if signedIn() && uid() == memberUid
+        && request.resource.data.approved == true
+        && !exists(/databases/$(database)/documents/biz_blocked/$(request.resource.data.phone))
+        && request.resource.data.keys().hasOnly(
+             ['name','phone','church','role','no','approved','consent','likes','createdAt','updatedAt','mustChangePw'])
+        && str(request.resource.data.name, 30)
+        && request.resource.data.phone is string
+        && request.resource.data.phone.matches('^01[0-9]{8,9}$')
+        && str(request.resource.data.church, 40)
+        && str(request.resource.data.role, 20)
+        && request.resource.data.consent.privacy is string;
+
+      // 본인 수정: 이용 상태·전화번호(로그인 ID)는 못 바꾼다
+      allow update: if signedIn() && (
+        isBizAdmin() ||
+        (uid() == memberUid
+          && !changed().hasAny(['approved','phone','createdAt'])
+          && optStr(request.resource.data, 'name', 30)
+          && optStr(request.resource.data, 'church', 40)
+          && optStr(request.resource.data, 'role', 20)
+          && optStr(request.resource.data, 'no', 30)
+          && (!('likes' in request.resource.data) || request.resource.data.likes.size() <= 500))
+      );
+      allow delete: if isBizAdmin() || (signedIn() && uid() == memberUid);
+    }
+
+    // 사업체: 회원만 열람, 승인 회원만 등록, 소유자/관리자만 수정
+    match /biz_businesses/{bizId} {
+      function validBiz(d) {
+        return str(d.name, 60) && str(d.cat, 20)
+          && optStr(d, 'desc', 2000) && optStr(d, 'addr', 200)
+          && optStr(d, 'mobile', 20) && optStr(d, 'bizPhone', 20)
+          && optStr(d, 'regNo', 20) && optStr(d, 'web', 300)
+          && optStr(d, 'thumb', 40000)
+          && (!('mobilePublic' in d) || d.mobilePublic is bool)
+          && (!('kw' in d) || (d.kw is list && d.kw.size() <= 10))
+          && (!('images' in d) || (d.images is list && d.images.size() <= 5))
+          && (!('recommended' in d) || d.recommended is bool) && optStr(d, 'recommendBy', 60);
+      }
+      // 미연결 업체(ownerUid=null: v1 명단·CSV 업로드)는 사장님 이름·번호가 들어 있으므로
+      // 관리자와 그 번호로 가입한 본인(연결용)만 읽는다. 회원 앱은 ownerUid != null 조건으로만 조회
+      allow read: if isBizAdmin()
+        || (isMember() && (resource.data.ownerUid != null || resource.data.claimPhone == me().phone));
+      allow create: if validBiz(request.resource.data) && (
+        isBizAdmin()   // 관리자: CSV 업로드로 미연결(ownerUid=null) 업체도 등록 가능
+        || (isActive() && request.resource.data.ownerUid == uid()
+            && request.resource.data.get('recommended', false) != true));   // 추천 업소 표시는 관리자만
+      allow update: if isBizAdmin()
+        || (isActive() && resource.data.ownerUid == uid()
+            && request.resource.data.ownerUid == uid()
+            && !changed().hasAny(['recommended', 'recommendBy'])
+            && validBiz(request.resource.data))
+        // 미리 등록된 업체 연결: 가입한 본인 전화번호와 같을 때만 소유자 지정 가능
+        || (isMember() && resource.data.ownerUid == null
+            && resource.data.claimPhone == me().phone
+            && request.resource.data.ownerUid == uid()
+            && changed().hasOnly(['ownerUid','ownerName','ownerChurch','ownerRole','claimPhone','updatedAt']));
+      allow delete: if isBizAdmin() || (isActive() && resource.data.ownerUid == uid());
+    }
+
+    // 구인구직
+    match /biz_jobs/{jobId} {
+      function validJob(d) {
+        return str(d.title, 80) && (d.kind == 'hire' || d.kind == 'seek')
+          && optStr(d, 'duty', 2000) && optStr(d, 'qual', 2000)
+          && optStr(d, 'pref', 2000) && optStr(d, 'cond', 2000)
+          && optStr(d, 'type', 20) && optStr(d, 'salary', 80)
+          && optStr(d, 'location', 120) && optStr(d, 'deadline', 10)
+          // 구직 글에는 연락처를 싣지 않는다(사업체 회원이 '연락 요청'을 보내는 방식)
+          && !('contactPhone' in d)
+          // 구인 글: 지원자가 바로 전화할 수 있게 할지(기본은 '지원하기'만)
+          && (!('allowCall' in d) || d.allowCall is bool)
+          // 구직 글: 성별·나이
+          && (!('gender' in d) || d.gender in ['남', '여'])
+          && (!('age' in d) || (d.age is int && d.age >= 14 && d.age <= 99))
+          // 구직 글 작성자 이름은 가려서 저장(김○○)
+          && (d.kind != 'seek' || isBizAdmin() || (d.authorName is string && d.authorName.matches('^.○+$')));
+      }
+      allow read: if isMember() || isBizAdmin();
+      // 구인(hire)은 본인 사업체 이름으로만 올릴 수 있다 (관리자는 예외)
+      function ownsBiz(bizId) {
+        return bizId is string
+          && get(/databases/$(database)/documents/biz_businesses/$(bizId)).data.ownerUid == uid();
+      }
+      allow create: if isActive() && request.resource.data.ownerUid == uid()
+        && validJob(request.resource.data)
+        && (request.resource.data.kind == 'seek' || isBizAdmin() || ownsBiz(request.resource.data.bizId));
+      allow update: if isBizAdmin()
+        || (isActive() && resource.data.ownerUid == uid()
+            && request.resource.data.ownerUid == uid() && validJob(request.resource.data));
+      allow delete: if isBizAdmin() || (isActive() && resource.data.ownerUid == uid());
+    }
+
+    // 구직 연락 요청: 사업체를 가진 회원 → 구직 글 작성자. 요청자 이름·사업체·번호가 구직자에게 전달된다
+    // 문서 ID = {jobId}_{요청자uid} 라서 한 글에 한 번만 보낼 수 있다
+    match /biz_contact_requests/{rid} {
+      function jobOf(id) { return get(/databases/$(database)/documents/biz_jobs/$(id)).data; }
+      function bizOf(id) { return get(/databases/$(database)/documents/biz_businesses/$(id)).data; }
+      allow read: if isBizAdmin()
+        || (signedIn() && (resource.data.seekerUid == uid() || resource.data.fromUid == uid()));
+      allow create: if isActive()
+        && request.resource.data.keys().hasOnly(['jobId','jobTitle','seekerUid','bizId','bizName','fromUid','fromName','fromRole','fromChurch','fromPhone','message','read','createdAt'])
+        && rid == request.resource.data.jobId + '_' + uid()
+        && request.resource.data.fromUid == uid()
+        && request.resource.data.fromPhone == me().phone
+        && request.resource.data.fromName == me().name
+        && request.resource.data.read == false
+        && str(request.resource.data.jobTitle, 80) && str(request.resource.data.bizName, 60)
+        && optStr(request.resource.data, 'message', 300)
+        && request.resource.data.seekerUid != uid()
+        && jobOf(request.resource.data.jobId).kind == 'seek'
+        && jobOf(request.resource.data.jobId).ownerUid == request.resource.data.seekerUid
+        && bizOf(request.resource.data.bizId).ownerUid == uid()
+        && bizOf(request.resource.data.bizId).get('recommended', false) != true;
+      allow update: if signedIn() && resource.data.seekerUid == uid() && changed().hasOnly(['read']);
+      allow delete: if isBizAdmin()
+        || (signedIn() && (resource.data.seekerUid == uid() || resource.data.fromUid == uid()));
+    }
+
+    // 구인 지원: 회원 → 구인 글 작성자(사장님). 지원자 이름·교회·번호와 소개가 사장님에게 전달된다
+    // 문서 ID = {jobId}_{지원자uid} 라서 한 글에 한 번만 지원할 수 있다. 내 구직 글을 이력서처럼 함께 보낼 수 있다
+    match /biz_applications/{aid} {
+      function jobOf(id) { return get(/databases/$(database)/documents/biz_jobs/$(id)).data; }
+      allow read: if isBizAdmin()
+        || (signedIn() && (resource.data.ownerUid == uid() || resource.data.fromUid == uid()));
+      allow create: if isActive()
+        && request.resource.data.keys().hasOnly(['jobId','jobTitle','ownerUid','bizId','bizName','fromUid','fromName','fromRole','fromChurch','fromPhone','intro','career','avail','seekJobId','seekJobTitle','read','createdAt'])
+        && aid == request.resource.data.jobId + '_' + uid()
+        && request.resource.data.fromUid == uid()
+        && request.resource.data.fromPhone == me().phone
+        && request.resource.data.fromName == me().name
+        && request.resource.data.read == false
+        && str(request.resource.data.jobTitle, 80) && str(request.resource.data.bizName, 60)
+        && str(request.resource.data.intro, 500) && request.resource.data.intro.size() > 0
+        && optStr(request.resource.data, 'career', 500) && optStr(request.resource.data, 'avail', 200)
+        && request.resource.data.ownerUid != uid()
+        && jobOf(request.resource.data.jobId).kind == 'hire'
+        && jobOf(request.resource.data.jobId).ownerUid == request.resource.data.ownerUid
+        && jobOf(request.resource.data.jobId).bizId == request.resource.data.bizId
+        && (!('seekJobId' in request.resource.data)
+            || (jobOf(request.resource.data.seekJobId).kind == 'seek'
+                && jobOf(request.resource.data.seekJobId).ownerUid == uid()
+                && str(request.resource.data.seekJobTitle, 80)));
+      allow update: if signedIn() && resource.data.ownerUid == uid() && changed().hasOnly(['read']);
+      allow delete: if isBizAdmin()
+        || (signedIn() && (resource.data.ownerUid == uid() || resource.data.fromUid == uid()));
+    }
+
+    // 설정: shop = 공지 탭 아래 제휴 쇼핑 링크(관리자 저장), shop_status = 서버가 매일 확인한 결과(서버만 씀),
+    //       app_logos = 지도 앱 로고(관리자·서버)
+    match /biz_config/{cid} {
+      // shop(제휴 쇼핑 링크)은 공개 정보라 누구나 읽는다 — 매매주 앱 하단에서도 같은 목록을 쓴다.
+      allow read: if cid == 'shop' || isMember() || isBizAdmin();
+      allow write: if isBizAdmin() && (
+        (cid == 'shop'
+          && request.resource.data.keys().hasOnly(['links', 'updatedAt', 'updatedBy'])
+          && request.resource.data.links is list && request.resource.data.links.size() <= 12)
+        // 지도 앱 로고(업체 상세 '길찾기'). 서버도 매일 비어 있는 칸을 채운다
+        || (cid == 'app_logos'
+          && request.resource.data.keys().hasOnly(['naver', 'kakao', 'tmap', 'updatedAt'])
+          && (!('naver' in request.resource.data) || (request.resource.data.naver is string && request.resource.data.naver.size() < 80000))
+          && (!('kakao' in request.resource.data) || (request.resource.data.kakao is string && request.resource.data.kakao.size() < 80000))
+          && (!('tmap' in request.resource.data) || (request.resource.data.tmap is string && request.resource.data.tmap.size() < 80000))));
+    }
+
+    // 공지: 회원 열람, 관리자 작성
+    match /biz_notices/{noticeId} {
+      allow read: if isMember() || isBizAdmin();
+      allow write: if isBizAdmin();
+    }
+
+    // 이미지·첨부파일 (data URL, 문서 하나에 한 개, 약 700KB 이하. 이미지는 앱에서 축소 후 저장)
+    match /biz_media/{mediaId} {
+      // 사진은 문서 ID 로만 열람(get). 전체 목록 조회는 관리자만 — 미연결 업체 사진까지 훑어보지 못하게
+      allow get: if isMember() || isBizAdmin();
+      allow list: if isBizAdmin();
+      allow create: if (isActive() || isBizAdmin())
+        && request.resource.data.ownerUid == uid()
+        && request.resource.data.data is string
+        && request.resource.data.data.size() < 1000000
+        && request.resource.data.data.matches('^data:[a-z0-9.+-]+/[a-z0-9.+-]+;base64,.*');
+      allow delete: if isBizAdmin() || (signedIn() && resource.data.ownerUid == uid());
+      allow update: if false;
+    }
+
+    // 관리자 알림 (신규 가입)
+    match /biz_notifications/{nid} {
+      allow read, update: if isBizAdmin();
+      allow create: if signedIn()
+        && request.resource.data.type == 'new_member'
+        && request.resource.data.uid == uid()
+        && request.resource.data.read == false
+        && request.resource.data.keys().hasOnly(['type','uid','name','church','role','createdAt','read']);
+      allow delete: if isBizAdmin();
+    }
+
+    // 챗봇 질문/답변: 서버(Admin SDK)만 쓰고, 관리자는 앱에서 답변
+    match /biz_chat_questions/{qid} {
+      allow read, update, delete: if isBizAdmin();
+      allow create: if false;
+    }
+    match /biz_chat_qa/{qid} {
+      allow read, write: if isBizAdmin();
+    }
+
+    // ── Biz-net v1 (구버전, 전환 기간 동안만 유지) ──────────────
+    // 전환(cutover) 완료 후 아래 두 블록을 `allow read, write: if false;` 로 바꿀 것.
+    // MIGRATION.md 의 4단계 참고.
     match /data/{document=**} {
       allow read, write: if true;
     }
@@ -15,7 +268,7 @@ service cloud.firestore {
       allow read, write: if true;
     }
 
-    // everydaywjesus.com: 누구나 읽고, 지정된 관리자만 변경할 수 있다.
+    // ── 매매주: 누구나 읽고, 지정된 관리자만 변경 ─────────────
     match /ewj_notices/{document=**}  { allow read: if true; allow write: if isEverydayAdmin(); }
     match /ewj_prayer1/{document=**}  { allow read: if true; allow write: if isEverydayAdmin(); }
     match /ewj_prayer2/{document=**}  { allow read: if true; allow write: if isEverydayAdmin(); }

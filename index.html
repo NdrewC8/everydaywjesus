@@ -227,6 +227,20 @@ body.admin-on .notice-edit-btn{display:inline-flex;align-items:center;gap:3px;}
 .toast.show{opacity:1;transform:translateX(-50%) translateY(0);}
 
 /* FOOTER */
+/* SHOP (Biz-net 관리자 > 🛍️ 쇼핑 과 같은 목록) */
+.shop-sec{max-width:640px;margin:0 auto;padding:8px max(16px,env(safe-area-inset-right)) 28px max(16px,env(safe-area-inset-left));}
+.shop-sec[hidden]{display:none;}
+.shop-h{font-family:'Noto Serif KR',serif;font-size:16px;font-weight:700;color:var(--gold-light);margin-bottom:4px;}
+.shop-sub{font-size:12px;color:var(--text-dim);margin-bottom:12px;}
+.shop-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;}
+.shop{display:flex;align-items:center;gap:10px;min-width:0;background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:10px 12px;text-decoration:none;color:var(--text);transition:border-color .2s,transform .1s;}
+.shop:hover{border-color:rgba(201,168,76,.5);}
+.shop:active{transform:scale(.98);}
+.shop .ic{flex:none;width:40px;height:40px;border-radius:11px;display:grid;place-items:center;font-size:20px;background:var(--card2);overflow:hidden;}
+.shop .ic.logo{background:#fff;}
+.shop .ic img{width:100%;height:100%;object-fit:contain;}
+.shop .nm{font-size:14px;font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.shop-note{margin-top:10px;font-size:10.5px;color:var(--text-dim);line-height:1.6;opacity:.8;}
 .site-footer{text-align:center;padding:24px 20px;border-top:1px solid var(--border);color:var(--text-dim);font-size:11px;letter-spacing:.1em;}
 
 
@@ -434,6 +448,13 @@ body.admin-on .notice-edit-btn{display:inline-flex;align-items:center;gap:3px;}
   <button class="add-btn" onclick="openAdd('truth','link')">＋ 항목 추가</button>
 </section>
 
+<section class="shop-sec" id="shopSec" aria-labelledby="shopH" hidden>
+  <h2 class="shop-h" id="shopH">🛍️ 쇼핑 전에 한 번 눌러 주세요</h2>
+  <p class="shop-sub">매매주 운영에 보탬이 됩니다.</p>
+  <div class="shop-grid" id="shopGrid"></div>
+  <p class="shop-note">이 영역의 링크는 쿠팡 파트너스, 네이버 쇼핑 커넥트, 오늘의집·컬리·올리브영·무신사 큐레이터, 알리익스프레스·아마존 제휴 활동의 일환으로, 구매가 발생하면 일정액의 수수료를 제공받습니다. As an Amazon Associate I earn from qualifying purchases.</p>
+</section>
+
 <footer class="site-footer">© <span id="footerYear"></span> Everyday with Jesus · everydaywjesus.com · <a href="#" id="adminAccess" onclick="openLoginModal();return false;" class="footer-admin-link" aria-label="관리자 로그인">관리자</a></footer>
 
 <!-- LOGIN MODAL -->
@@ -468,7 +489,7 @@ body.admin-on .notice-edit-btn{display:inline-flex;align-items:center;gap:3px;}
 
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
-import { getFirestore, collection, doc, getDocs, addDoc, updateDoc, deleteDoc, serverTimestamp }
+import { getFirestore, collection, doc, getDoc, getDocs, addDoc, updateDoc, deleteDoc, serverTimestamp }
   from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
 import { getAuth, signInWithEmailAndPassword, sendPasswordResetEmail, signOut, onAuthStateChanged }
   from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
@@ -1208,6 +1229,44 @@ function showToast(msg){
 window.showToast = showToast;
 
 init();
+/* ── 쇼핑 링크 ──
+   Biz-net 관리자 > 🛍️ 쇼핑에서 저장한 biz_config/shop 을 그대로 쓴다(로고 포함).
+   못 읽으면(규칙 미게시·오프라인) 아래 기본 목록을 보여 준다. */
+const SHOP_DEFAULT = [
+  {name:'쿠팡',icon:'🚀',url:'https://link.coupang.com/a/jyvtuljTUa'},
+  {name:'네이버쇼핑',icon:'🟢',url:'https://naver.me/xiL4orWs'},
+  {name:'오늘의집',icon:'🏠',url:'https://ozip.me/R4KBGyC?af'},
+  {name:'컬리',icon:'🥬',url:'https://lounge.kurly.com/link/eZuw-tnlb'},
+  {name:'올리브영',icon:'💄',url:'https://oy.run/vmR9YNjBc74Toe'},
+  {name:'무신사',icon:'👕',url:'https://www.musinsa.com/curator/goods/ZWNjkRba'},
+  {name:'알리익스프레스',icon:'🛒',url:'https://s.click.aliexpress.com/e/_c4CVdpxT'},
+  {name:'아마존',icon:'📦',url:'https://amzn.to/4ldtz1m'}
+];
+function shopUrl(u){
+  const t=String(u||'').trim(); if(!t||/\s/.test(t)) return '';
+  try{const x=new URL(/^https?:\/\//i.test(t)?t:'https://'+t);return /^https?:$/.test(x.protocol)?x.href:'';}catch(e){return '';}
+}
+const shopLogo = s => /^data:image\/(png|jpeg|gif|webp|x-icon|vnd\.microsoft\.icon);base64,[a-z0-9+/=]+$/i.test(s||'') ? s : '';
+function renderShop(list){
+  const grid=document.getElementById('shopGrid'), sec=document.getElementById('shopSec');
+  grid.textContent='';
+  (list||[]).forEach(s=>{
+    const href=shopUrl(s&&s.url); if(!href||!s.name) return;
+    const a=document.createElement('a');
+    a.className='shop'; a.href=href; a.target='_blank'; a.rel='noopener noreferrer sponsored';
+    const ic=document.createElement('span'); ic.className='ic'; ic.setAttribute('aria-hidden','true');
+    const logo=shopLogo(s.logo);
+    if(logo){ic.classList.add('logo');const im=document.createElement('img');im.src=logo;im.alt='';ic.appendChild(im);}
+    else ic.textContent=s.icon||'🛍️';
+    const nm=document.createElement('b'); nm.className='nm'; nm.textContent=s.name;
+    a.append(ic,nm); grid.appendChild(a);
+  });
+  sec.hidden=!grid.children.length;
+}
+renderShop(SHOP_DEFAULT);
+getDoc(doc(db,'biz_config','shop'))
+  .then(d=>{const l=d.exists()&&d.data().links; if(Array.isArray(l)&&l.length) renderShop(l);})
+  .catch(()=>{});
 </script>
 
 <script>
